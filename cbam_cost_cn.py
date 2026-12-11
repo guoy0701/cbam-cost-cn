@@ -208,6 +208,36 @@ def quote(cn, tons=1.0, year=2026, country='CN', price=None, actual=None, route=
     return res
 
 
+def precursor_estimate(own, items, year, country='CN', apply_markup=False):
+    """计入排放 = 本厂直接排放 own + Σ（前体耗量比 × 前体值）。
+
+    items 是 [(cn, 耗量比, 实际值或 None)]；没给实际值的前体用该国默认值表里的值
+    （按 emissions_scope 取 direct 或 total）。返回 (合计值, 明细列表)。
+    """
+    if own is None:
+        raise CbamError('用 --precursor 时必须同时给 --own（本厂加工环节直接排放 tCO2e/吨货）')
+    total = float(own)
+    details = []
+    for cn, ratio, actual in items:
+        cn = norm_cn(cn)
+        if actual is not None:
+            value, source = float(actual), '实际值'
+        else:
+            row, _ = find_dv(cn, country)
+            scope = emissions_scope(row['sector'])
+            value = row['direct'] if scope == 'direct' else row['total']
+            if value is None:
+                raise CbamError('%s 的默认值是空的（N/A），本工具算不了' % row['code'])
+            source = '默认值'
+            if apply_markup:
+                mu = markup(row['sector'], year)
+                value = value * (1 + mu)
+                source = '默认值+加价'
+        total += float(ratio) * value
+        details.append({'cn': cn, 'ratio': float(ratio), 'value': value, 'source': source})
+    return total, details
+
+
 def breakeven(res, report_cost_cny, fx):
     """做一次实测+核查要多少吨才回本。"""
     a = res['actual']
@@ -340,7 +370,7 @@ REPLY = """收到欧盟进口商的 CBAM 数据问卷，先按这张单子准备
   - 报告期（2026 年进口的货，报告期就是 2026 年）
   - 生产路线（高炉-转炉 / 废钢-电炉 / 原铝 / 再生铝 等）和本工序的边界
   - 本货物的直接排放强度 tCO2e/吨（水泥、化肥还要间接排放）
-  - 外购前体（粗钢、钢坯、盘条、原铝……）的来源、用量、每吨排放；上游没核查报告的，按前体默认值算
+  - 外购前体（粗钢、钢坯、盘条、原铝……）的来源、用量、每吨排放；上游没核查报告的，按前体默认值算；多家供应商按用量加权平均，拿不到报告的部分用默认值
   - 经欧盟认可核查机构出具的核查报告（2026 年起实测值必须核查；没有核查的实际值，进口商只能退回用默认值）
 
 三、不建议的做法
@@ -387,6 +417,18 @@ def cmd_batch(path, year, price, out):
     return tot_d, tot_a, [e for _, _, e in rows if e]
 
 
+def fmt_precursor_summary(own, details, total, markup_total=None):
+    parts = ['本厂 %g' % own]
+    for d in details:
+        v = '%s × %g × %.3f（%s）' % (d['cn'], d['ratio'], d['value'], d['source'])
+        parts.append(v)
+    L = ['计入排放（前体按默认值叠加）：%s = %.3f tCO2e/吨货' % (' + '.join(parts), total)]
+    if markup_total is not None:
+        L.append('前体默认值要不要加价，商务部问答和欧委会第 4 号指南都没写明；按加价算约 %.3f（加 --precursor-markup）'
+                 % markup_total)
+    return '\n'.join(L)
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog='cbam_cost_cn', description='欧盟 CBAM 出口测算：默认值要多付多少、实测值值不值')
     p.add_argument('--version', action='version', version=__version__)
@@ -408,6 +450,13 @@ def main(argv=None):
         s.add_argument('--bm', type=float, help='直接给基准值（按 A 栏+前体自己算好的）')
         s.add_argument('--carbon-paid', type=float, default=0.0, help='原产地已付碳价，欧元/吨货')
         s.add_argument('--fob', type=float, help='离岸价，欧元/吨，用来算占比')
+        s.add_argument('--own', type=float,
+                       help='本厂加工环节直接排放 tCO2e/吨货（配合 --precursor 叠加前体）')
+        s.add_argument('--precursor', action='append',
+                       help='外购前体 CN:耗量比[:实际值]，如 72139110:1.1 或 72139110:1.1:2.0；'
+                            '不给实际值就用该国默认值，可给多次')
+        s.add_argument('--precursor-markup', action='store_true',
+                       help='没给实际值的前体默认值也按当年加价比例加价')
 
     s = sub.add_parser('calc', help='算一种货按默认值和实测值各要多少钱')
     common(s)
@@ -428,16 +477,57 @@ def main(argv=None):
     sub.add_parser('prices', help='已公布的证书价、加价和 CBAM 系数')
     sub.add_parser('sources', help='数据出处')
 
+    def parse_precursor(specs):
+        items = []
+        for sp in specs:
+            parts = sp.split(':')
+            if len(parts) not in (2, 3):
+                raise CbamError('--precursor 格式是 CN:耗量比[:实际值]，如 72139110:1.1；收到 %r' % sp)
+            cn = parts[0].strip()
+            if len(''.join(ch for ch in cn if ch.isdigit())) < 4:
+                raise CbamError('前体 CN 编码至少 4 位：%r' % cn)
+            try:
+                ratio = float(parts[1])
+            except ValueError:
+                raise CbamError('--precursor 的耗量比要是数字：%r' % sp)
+            actual = None
+            if len(parts) == 3 and parts[2].strip():
+                try:
+                    actual = float(parts[2])
+                except ValueError:
+                    raise CbamError('--precursor 的实际值要是数字：%r' % sp)
+            items.append((cn, ratio, actual))
+        return items
+
     a = p.parse_args(argv)
     try:
+        precursor_specs = getattr(a, 'precursor', None) if getattr(a, 'cmd', None) in ('calc', 'breakeven') else None
+        precursor_items = parse_precursor(precursor_specs) if precursor_specs else None
+        actual_eff = getattr(a, 'actual', None)
+        pre_details = None
+        if precursor_items is not None:
+            if actual_eff is not None:
+                raise CbamError('--precursor（前体按默认值叠加）和 --actual（直接给实际排放强度）只能二选一')
+            if a.own is None:
+                raise CbamError('用 --precursor 时必须同时给 --own（本厂加工环节直接排放 tCO2e/吨货）')
+            actual_eff, pre_details = precursor_estimate(a.own, precursor_items, a.year, a.country,
+                                                         a.precursor_markup)
+            markup_total = None
+            if any(d['source'] == '默认值' for d in pre_details):
+                mt, _ = precursor_estimate(a.own, precursor_items, a.year, a.country, True)
+                markup_total = mt
         if a.cmd == 'lookup':
             print(fmt_lookup(a.cn, a.country, a.year))
         elif a.cmd == 'calc':
-            print(fmt_quote(quote(a.cn, a.tons, a.year, a.country, a.price, a.actual, a.route,
+            print(fmt_quote(quote(a.cn, a.tons, a.year, a.country, a.price, actual_eff, a.route,
                                   a.carbon_paid, a.fob, a.bm)))
+            if pre_details is not None:
+                print(fmt_precursor_summary(a.own, pre_details, actual_eff, markup_total))
         elif a.cmd == 'breakeven':
-            r = quote(a.cn, a.tons, a.year, a.country, a.price, a.actual, a.route, a.carbon_paid, a.fob, a.bm)
+            r = quote(a.cn, a.tons, a.year, a.country, a.price, actual_eff, a.route, a.carbon_paid, a.fob, a.bm)
             years = [int(x) for x in a.years.split(',') if x.strip()] if a.years else []
+            if pre_details is not None:
+                print(fmt_precursor_summary(a.own, pre_details, actual_eff, markup_total))
             print(fmt_quote(r))
             print()
             print(fmt_breakeven(r, a.report_cost, a.fx, years))

@@ -90,6 +90,31 @@ class TestMath(unittest.TestCase):
             c.quote('7318', 1, 2026)
 
 
+class TestPrecursor(unittest.TestCase):
+    def test_estimate_default_value(self):
+        total, details = c.precursor_estimate(0.1, [('72139110', 1.1, None)], 2026)
+        self.assertAlmostEqual(total, 0.1 + 1.1 * 3.169)
+        self.assertEqual(len(details), 1)
+        self.assertEqual(details[0]['source'], '默认值')
+        self.assertAlmostEqual(details[0]['value'], 3.169)
+
+    def test_estimate_actual_value(self):
+        total, details = c.precursor_estimate(0.1, [('72139110', 1.1, 2.0)], 2026)
+        self.assertAlmostEqual(total, 0.1 + 1.1 * 2.0)
+        self.assertEqual(details[0]['source'], '实际值')
+
+    def test_estimate_markup(self):
+        total, details = c.precursor_estimate(0.1, [('72139110', 1.1, None)], 2026, apply_markup=True)
+        self.assertAlmostEqual(total, 0.1 + 1.1 * 3.169 * 1.1)
+        self.assertEqual(details[0]['source'], '默认值+加价')
+
+    def test_estimate_bad_cn(self):
+        with self.assertRaises(c.CbamError):
+            c.precursor_estimate(0.1, [('73', 1.1, None)], 2026)
+        with self.assertRaises(c.CbamError):
+            c.precursor_estimate(0.1, [('84713000', 1.1, None)], 2026)
+
+
 class TestCli(unittest.TestCase):
     def run_cli(self, *args):
         out, err = io.StringIO(), io.StringIO()
@@ -122,6 +147,27 @@ class TestCli(unittest.TestCase):
             code, out, _ = self.run_cli(*args)
             self.assertEqual(code, 0, args)
             self.assertTrue(out.strip())
+
+    def test_precursor_conflicts_with_actual(self):
+        code, _, err = self.run_cli('calc', '--cn', '73181582', '--own', '0.1',
+                                    '--precursor', '72139110:1.1', '--actual', '2.3')
+        self.assertEqual(code, 2)
+        self.assertIn('只能二选一', err)
+
+    def test_precursor_breakeven(self):
+        code, out, err = self.run_cli('breakeven', '--cn', '73181582', '--own', '0.1',
+                                      '--precursor', '72139110:1.1', '--route', 'C')
+        self.assertEqual(code, 0, err)
+        self.assertIn('前体按默认值叠加', out)
+        self.assertIn('回本吨数', out)
+
+    def test_precursor_summary_line(self):
+        code, out, _ = self.run_cli('calc', '--cn', '73181582', '--own', '0.1',
+                                    '--precursor', '72139110:1.1')
+        self.assertEqual(code, 0)
+        self.assertIn('计入排放（前体按默认值叠加）：本厂 0.1 + 72139110 × 1.1 × 3.169（默认值） = 3.586 tCO2e/吨货',
+                      out)
+        self.assertIn('加 --precursor-markup', out)
 
     def test_bad_code(self):
         code, _, err = self.run_cli('calc', '--cn', '84713000')
